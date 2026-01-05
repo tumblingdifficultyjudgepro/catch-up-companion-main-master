@@ -1,5 +1,7 @@
-flask
 twilio
-google-generativeai
+flask
+openai
 python-dotenv
-gunicorn
+google-generativeai
+selenium
+webdriver-manager

@@ -1,0 +1,4 @@
+2026/01/05-17:17:44.533 3ad4 Reusing MANIFEST C:\Users\user\Desktop\Apps\catch-up-companion-main-master\selenium_session_v3\Default\IndexedDB\https_web.whatsapp.com_0.indexeddb.leveldb/MANIFEST-000001
+2026/01/05-17:17:44.540 3ad4 Recovering log #2805
+2026/01/05-17:17:44.589 3ad4 Reusing old log C:\Users\user\Desktop\Apps\catch-up-companion-main-master\selenium_session_v3\Default\IndexedDB\https_web.whatsapp.com_0.indexeddb.leveldb/002805.log 
+2026/01/05-17:17:46.486 2130 Manual compaction at level-0 from '\x00:\x00\x00\x00' @ 72057594037927935 : 1 .. '\x00;\x00\x00\x00' @ 0 : 0; will stop at (end)
