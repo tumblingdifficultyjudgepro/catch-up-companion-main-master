@@ -1,5 +1,6 @@
 import os
 import time
+import datetime
 import sys
 from selenium import webdriver
 from selenium.webdriver.common.by import By
@@ -28,6 +29,38 @@ if not api_key:
         sys.exit(1)
 
 genai.configure(api_key=api_key)
+
+def get_operational_week(date_obj):
+    """
+    Calculates the operational week number.
+    The week containing January 1st is always Week 1 of the new year.
+    Weeks start on Sunday.
+    """
+    year = date_obj.year
+    
+    def get_first_sunday(y):
+        jan1 = datetime.date(y, 1, 1)
+        # weekday: Mon=0, Tue=1, Wed=2, Thu=3, Fri=4, Sat=5, Sun=6
+        # To get the Sunday on or before Jan 1:
+        # If Jan 1 is Sun(6), offset 0.
+        # If Jan 1 is Mon(0), offset 1.
+        # If Jan 1 is Thu(3), offset 4.
+        offset = (jan1.weekday() + 1) % 7
+        return jan1 - datetime.timedelta(days=offset)
+
+    this_year_start = get_first_sunday(year)
+    next_year_start = get_first_sunday(year + 1)
+    
+    if date_obj >= next_year_start:
+        # It belongs to the next week-year
+        delta = (date_obj - next_year_start).days
+        return (delta // 7) + 1
+    elif date_obj < this_year_start:
+        # It belongs to the previous week-year
+        return get_operational_week(datetime.date(year - 1, 12, 31))
+    else:
+        delta = (date_obj - this_year_start).days
+        return (delta // 7) + 1
 
 def setup_driver():
     print("Launching Chrome...")
@@ -59,14 +92,22 @@ def summarize_text(text, week_num, date_range_str=""):
 
         # Add context about the specific week
         current_date = time.strftime("%d/%m/%Y")
-        context = f"Current Date: {current_date}\nOperational Week Number: {week_num}\nStrict Date Range for Report: {date_range_str}\n"
+        context = f"Current Date: {current_date}\nStrict Date Range for Report: {date_range_str}\n"
         
-        full_prompt = f"{base_prompt}\n\n{context}\n\nChat History (Raw Logs):\n{text}"
+        # Format the base_prompt with the week_num if placeholder exists
+        try:
+            formatted_base_prompt = base_prompt.replace("{week_num}", str(week_num))
+        except:
+            formatted_base_prompt = base_prompt
+
+        full_prompt = f"{formatted_base_prompt}\n\n{context}\n\nChat History (Raw Logs):\n{text}"
         
-        # User requested to return to the working model.
-        # 'gemini-2.5-flash' is hitting limits.
-        # 'gemini-2.0-flash-exp' is the most robust option available in your list with separate quota.
-        model_name = 'gemini-2.0-flash-exp'
+        # Final reinforcement to ensure instructions are followed
+        reinforcement = "\nIMPORTANT: Strictly follow the mapping dictionary (e.g., ק. אגם -> ק. אג\"ם, כפכף -> ככ) and NEVER include real names of individuals. Use the provided template format exactly."
+        
+        full_prompt = f"{formatted_base_prompt}\n\n{context}\n\nChat History (Raw Logs):\n{text}\n{reinforcement}"
+        
+        model_name = 'gemini-2.0-flash'
         print(f"Using model: {model_name}")
         model = genai.GenerativeModel(model_name)
         response = model.generate_content(full_prompt)
@@ -163,12 +204,22 @@ def filter_messages(messages):
     return relevant_messages
 
 def main():
-    chat_name = input("Enter the exact name of the group/chat: ").strip()
-    if not chat_name:
-        print("Chat name cannot be empty.")
-        return
+    chat_name = "פנתר - מבצעים"
+    print(f"Targeting chat: {chat_name}")
         
+    # Calculate suggested week number based on the operational week being summarized
+    # The week being summarized is usually the one ending on the most recent Sunday.
+    today = datetime.date.today()
+    days_to_subtract = (today.weekday() - 6) % 7
+    op_end = today - datetime.timedelta(days=days_to_subtract)
+    op_start = op_end - datetime.timedelta(days=7)
+    
+    suggested_week = get_operational_week(op_start)
+    week_str = str(suggested_week).zfill(2)
+
     week_num = input("Enter the Operational Week Number: ").strip()
+    if not week_num:
+        week_num = week_str
 
     driver = setup_driver()
     try:
@@ -197,8 +248,9 @@ def main():
         # INCREMENTAL SCRAPING LOGIC
         # WhatsApp Web virtualizes the list. We must scrape visible messages, scroll up, scrape again.
         # We use a Set to deduplicate messages.
-        collected_messages = set()
-        unique_ordered_messages = [] # List to keep roughly chronological order if we reverse later
+        # Use a Dict to deduplicate messages by metadata (timestamp+sender)
+        # This allows us to keep only the longest/fullest version if an edited or "Read more" message is encountered
+        collected_dict = {} 
         
         from selenium.webdriver.common.action_chains import ActionChains
         actions = ActionChains(driver)
@@ -211,7 +263,6 @@ def main():
             pass
             
         # CALCULATE TARGET START DATE (Last Sunday)
-        import datetime
         import re
         today = datetime.date.today()
         # Mon=0...Sun=6. 
@@ -294,32 +345,62 @@ def main():
                             pass
                 
                 # Capture messages from current view
-                current_block = []
                 for row in rows:
                     try:
+                        # 1. Extract Metadata (Timestamp + Sender)
                         metadata = ""
                         try:
                             meta_elem = row.find_element(By.CSS_SELECTOR, 'div[data-pre-plain-text]')
-                            raw_meta = meta_elem.get_attribute("data-pre-plain-text")
-                            if raw_meta:
-                                metadata = f"{raw_meta} "
+                            metadata = meta_elem.get_attribute("data-pre-plain-text") or ""
                         except:
                             pass
                         
-                        text = row.text.replace('\n', ' ')
-                        full_line = f"{metadata}{text}"
-                        
-                        if text and len(text) > 2 and full_line not in collected_messages:
-                            collected_messages.add(full_line)
-                            current_block.append(full_line)
-                    except:
+                        if not metadata: continue
+
+                        # 2. Aggressive Expand & Capture (The "Copy" method)
+                        # We force expansion and then take textContent which is the most reliable
+                        try:
+                            # Force expansion with a retry loop
+                            for _ in range(3):
+                                # Check for the specific "Read more" span
+                                btns = row.find_elements(By.XPATH, ".//span[@role='button'][contains(., 'קרא עוד') or contains(., 'Read more')]")
+                                if not btns:
+                                    # If no button, check if ellipsis exists in the last characters
+                                    row_text = row.text
+                                    if "…" not in row_text[-5:]:
+                                        break # Not truncated
+                                    # Try a fallback click on the row to expand
+                                    driver.execute_script("arguments[0].click();", row)
+                                else:
+                                    # Found the button - scroll to it and click
+                                    driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'nearest'});", btns[0])
+                                    time.sleep(0.3)
+                                    driver.execute_script("arguments[0].click();", btns[0])
+                                
+                                time.sleep(0.7) # Wait for text to populate
+
+                            # Now capture the full content like a "Copy" operation
+                            msg_body = row.find_element(By.CSS_SELECTOR, ".copyable-text.selectable-text")
+                            text = driver.execute_script("return arguments[0].textContent;", msg_body)
+                        except:
+                            # Fallback if specific selectors fail
+                            text = row.text
+
+                        # 3. Cleanup
+                        if text:
+                            text = text.replace("קרא עוד", "").replace("Read more", "").strip()
+
+                        # 4. Store only the longest version (metadata is unique per message)
+                        if metadata and text:
+                            full_msg = f"{metadata}{text}"
+                            if metadata not in collected_dict or len(full_msg) > len(collected_dict[metadata]):
+                                collected_dict[metadata] = full_msg
+                                
+                    except Exception:
                         continue
                 
-                if current_block:
-                    unique_ordered_messages = current_block + unique_ordered_messages
-
                 if scroll_count % 10 == 0:
-                    print(f"  Step {scroll_count}: Collected {len(collected_messages)} unique messages...")
+                    print(f"  Step {scroll_count}: Collected {len(collected_dict)} unique messages...")
                 
                 # B. SCROLL LOGIC
                 if rows:
@@ -328,12 +409,14 @@ def main():
                 else:
                     driver.find_element(By.ID, 'main').send_keys(Keys.PAGE_UP)
                 
-                time.sleep(1.0) # Wait for network
+                time.sleep(1.2) # Wait for network
                 
             except Exception as e:
+                # print(f"Error during scroll loop: {e}") # Debugging
                 pass
         
-        raw_text_list = unique_ordered_messages
+        # Convert the dictionary values (the longest version of each message) back to a list
+        raw_text_list = list(collected_dict.values())
         
         if not raw_text_list:
             print("No messages found.")
@@ -341,7 +424,6 @@ def main():
 
         # CALCULATE DATES FOR VERIFICATION
         # User defined week: Sunday 08:00 to Sunday 08:00
-        import datetime
         try:
             today = datetime.date.today()
             
@@ -381,7 +463,8 @@ def main():
             f.write("--- KEPT MESSAGES ---\n")
             f.write("\n".join(filtered_text_list))
             f.write("\n\n--- DISCARDED (Sample) ---\n")
-            f.write("\n".join(list(collected_messages - set(filtered_text_list))[:50]))
+            discarded = [m for m in raw_text_list if m not in set(filtered_text_list)]
+            f.write("\n".join(discarded[:50]))
         print("(Debug log saved to debug_filtered_log.txt)")
 
         full_text = "\n".join(filtered_text_list)
